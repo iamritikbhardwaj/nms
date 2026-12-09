@@ -44,13 +44,17 @@ Create local secrets before starting the stack:
 
 ```bash
 cp .env.example .env
-# Replace every placeholder. Generate the operator token with:
-openssl rand -base64 48
+# Replace every placeholder. Generate NMS_JWT_SECRET with:
+openssl rand -hex 32
+# Start the database and create the first administrator interactively:
+docker compose run --build --rm -it nms-middleware /usr/local/bin/nms-middleware bootstrap-admin -username admin
+# Start the NMS services:
 docker compose up --build -d
 ```
 
-Enter the `NMS_BOOTSTRAP_TOKEN` value stored in the Git-ignored `.env` at the
-command-center login. Retrieval and rotation instructions are in
+Sign in with the username and password created by the one-time bootstrap
+command. The password is prompted interactively and is never passed in command
+arguments. JWT secret rotation and account management instructions are in
 [`docs/running.md`](docs/running.md). For any networked deployment, terminate
 approved TLS in front of the UI and complete the controls in
 `docs/ui-security-baseline.md`; the loopback HTTP binding is development only.

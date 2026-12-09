@@ -108,7 +108,7 @@ The Compose DB and Telegraf image tags use `latest` tags today. The middleware
 and UI containers use read-only filesystems, drop Linux capabilities, and set
 `no-new-privileges`; those container controls do not replace network policy,
 TLS, secrets management, backups, or host hardening. `DB_PASSWORD` and
-`NMS_BOOTSTRAP_TOKEN` are supplied from `.env`; the DB DSN currently sets
+`NMS_JWT_SECRET` are supplied from `.env`; the DB DSN currently sets
 `sslmode=disable`, which is suitable only for the private Compose network unless
 the deployment changes the database transport design.
 
@@ -127,13 +127,16 @@ Compose file does not publish that port to the host.
 
 Read [`../main.go`](../main.go) top to bottom to follow process startup:
 
-1. Parse `-db-dsn` and `-env`; `NMS_DB_DSN` provides the default DSN. The
-   production flag selects JSON logging; otherwise logs are text.
-2. Create an in-memory session store. Startup fails unless
-   `NMS_BOOTSTRAP_TOKEN` has at least 32 characters.
-3. Open and ping a `pgxpool` (maximum 25, minimum 5 connections).
-4. Install the audit recorder, create a signal-cancelled root context, then
-   run `db.RunMigrations` before launching engines.
+1. The separate `bootstrap-admin` CLI command opens the database, runs schema
+   synchronization, seeds the permission catalog, and interactively creates
+   the first administrator if no users exist.
+2. Normal startup parses `-db-dsn` and `-env`; `NMS_DB_DSN` provides the
+   default DSN. The production flag selects JSON logging; otherwise logs are
+   text.
+3. Open and ping a `pgxpool` (maximum 25, minimum 5 connections), create the
+   signal-cancelled root context, run `db.RunMigrations`, and seed RBAC.
+4. Create the JWT session store using `NMS_JWT_SECRET`, then install the audit
+   recorder before launching engines.
 5. Start ICMP sweeps every 15 seconds, topology sync every 30 seconds, device
    discovery every minute, and five alarm workers with a 30-second evaluation
    tick.
@@ -332,7 +335,7 @@ Routes are registered in [`../main.go`](../main.go); handlers are in
 | Method and path | Authentication | Handler behavior |
 |---|---|---|
 | `GET /healthz` | None | Liveness response, HTTP 204 |
-| `POST /api/session` | Bootstrap token | Checks same-origin, exchanges token for session cookie and CSRF token |
+| `POST /api/session` | Username and password | Checks same-origin, verifies password hash, issues JWT cookie and CSRF token |
 | `GET /api/session` | Session cookie | Returns current CSRF token/session status |
 | `DELETE /api/session` | Session + CSRF | Ends session |
 | `GET /api/v1/dashboard` | Session | Dashboard aggregates, events, recent series and topology |
@@ -347,14 +350,20 @@ Routes are registered in [`../main.go`](../main.go); handlers are in
 | `GET /api/v1/configuration/devices` | Session | Current SNMP identity evidence and detected OS/profile eligibility for each monitored device |
 | `GET /api/v1/configuration/plans` | Session | Newest-first list of the latest 100 saved CLI drafts |
 | `POST /api/v1/configuration/plans` | Session + CSRF | Validate and save a VLAN or switchport command preview; never contacts a device |
+| `GET /api/v1/permissions` | Session (`roles.manage`) | Fixed application permission catalog |
+| `GET/POST /api/v1/roles`, `PUT/DELETE /api/v1/roles/{id}` | Session (`roles.manage`); CSRF for writes | List and manage custom roles; the built-in admin role is protected |
+| `GET/POST /api/v1/users`, `PUT /api/v1/users/{id}` | Session (`users.manage`); CSRF for writes | List and manage accounts; role assignment additionally requires `roles.manage` |
 
-`handlers/security.go` holds sessions in process memory for eight hours. Login
-uses a shared bootstrap token and assigns the actor `bootstrap-admin`; restarting
-the middleware invalidates sessions. This is single shared-operator identity,
-not per-user SSO or role-based access control. Cookies are HttpOnly and
-SameSite=Strict; HTTPS requests use a `__Host-` cookie with Secure. Mutating
-requests require same-origin and a CSRF token. Nginx adds browser security
-headers and rate limits login/API requests.
+`handlers/security.go` issues eight-hour HS256 JWTs and validates each against
+the active PostgreSQL session row. A new login replaces the user's prior
+session; disabling a user or changing their role invalidates it. Passwords are
+stored as Argon2id hashes. The built-in admin role is protected, while custom
+roles can receive only permissions from the fixed application catalog.
+Permission checks are enforced by API middleware, not only by frontend
+navigation; creating an account or changing its role also requires `roles.manage`.
+Cookies are HttpOnly and SameSite=Strict; HTTPS requests use a `__Host-` cookie
+with Secure. Mutating requests require same-origin and a CSRF token. Nginx adds
+browser security headers and rate limits login/API requests.
 
 Audit records contain actor, action, outcome, HTTP method/path, status code and
 time. They intentionally omit request bodies and query strings. The recorder is
@@ -420,6 +429,7 @@ nms/
 ├── docker-compose.yml                   Local services, networks, volumes, and ports
 ├── dockerfile                           Go middleware container build
 ├── go.mod, go.sum                       Go module and dependency checksums
+├── auth_bootstrap.go                    Interactive one-time first-admin CLI
 ├── main.go                              Startup, workers, routes, shutdown
 ├── migration.sql                        Fresh-database schema and demo seed data
 ├── mock-entrypoint.sh                   Mock-agent container startup
@@ -479,7 +489,11 @@ nms/
 │   ├── devices.go                       Device inventory CRUD and model validation
 │   ├── inventory.go                     Fleet and device-detail APIs
 │   ├── monitoring_mode.go               Test/production monitoring mode API
-│   ├── security.go                      Sessions, CSRF, origin checks, security headers
+│   ├── password.go                      Argon2id hashing and verification
+│   ├── password_test.go                 Password hashing and validation tests
+│   ├── rbac.go                           Permission catalog, roles, and user APIs
+│   ├── rbac_test.go                      User role-assignment authorization tests
+│   ├── security.go                      JWT sessions, CSRF, origin checks, security headers
 │   └── security_test.go                 Authentication and security tests
 ├── output/pdf/
 │   └── nms-statement-of-work.pdf         Project statement-of-work document
@@ -572,3 +586,119 @@ Treat the default Compose stack as a development/demo environment until its
 seed inventory, plaintext credentials, supported OIDs, routing, TLS,
 persistence, backup, and monitoring are adapted and verified for the customer
 network.
+
+## 11. Technology and protocol study guide
+
+This section maps the technologies and network protocols to the code that uses
+them. “Current” means present in the repository; “planned” means a gap or
+candidate from [`product-future-scope.md`](product-future-scope.md), not an
+implemented feature.
+
+### Detailed runtime and protocol graph
+
+```mermaid
+flowchart LR
+  SW[Switches and routers]
+  TG[Telegraf collector]
+  GO[Go middleware]
+  VOL[(Shared generated-config volume)]
+  DB[(PostgreSQL with TimescaleDB)]
+  WEB[Operator browser<br/>React and TypeScript]
+  NGINX[Nginx UI container]
+  GF[Grafana engineering UI]
+
+  SW -->|SNMP GET/table polling<br/>UDP 161; v1/v2c today| TG
+  SW -->|ICMP Echo requests| GO
+  TG -->|PostgreSQL wire protocol<br/>TCP 5432 in Compose| DB
+  GO -->|pgx / PostgreSQL wire protocol<br/>TCP 5432 in Compose| DB
+  WEB -->|HTTP, JSON, session cookie,<br/>CSRF-protected writes| NGINX
+  NGINX -->|HTTP reverse proxy<br/>TCP 8080 inside Compose| GO
+  GF -->|SQL datasource<br/>TCP 5432 in Compose| DB
+  GO -->|Generated Telegraf TOML| VOL
+  VOL -->|Read-only mount and config watch| TG
+
+  subgraph CurrentPollData["Current polled data"]
+    SYS[SNMP system MIB<br/>sysName, sysDescr, uptime, sysObjectID]
+    IFMIB[IF-MIB<br/>interface state and counters]
+    LLMIB[LLDP-MIB<br/>neighbor table]
+  end
+  TG -.-> SYS
+  TG -.-> IFMIB
+  TG -.-> LLMIB
+
+  subgraph Planned["Planned or unselected; not implemented"]
+    V3[SNMPv3 authPriv<br/>credential profiles]
+    TRAP[SNMP traps and informs<br/>commonly UDP 162]
+    SYSLOG[Syslog ingestion<br/>transport/port policy TBD]
+    CFG[Switch configuration adapter]
+    CLI[SSH CLI<br/>candidate: TCP 22]
+    NETCONF[NETCONF over SSH<br/>candidate: TCP 830]
+    RESTCONF[RESTCONF over HTTPS<br/>candidate: HTTPS]
+    VERIFY[Backup, diff, approval,<br/>apply, verify, rollback]
+  end
+  SW -.->|secure polling| V3
+  SW -.->|device events| TRAP
+  SW -.->|device events| SYSLOG
+  GO -.-> CFG
+  CFG -.-> CLI
+  CFG -.-> NETCONF
+  CFG -.-> RESTCONF
+  CFG -.-> VERIFY
+
+  classDef current fill:#173d35,stroke:#57d3a0,color:#e7fff5
+  classDef planned fill:#172d4a,stroke:#72a7ff,color:#eaf2ff
+  class SW,TG,GO,DB,WEB,NGINX,GF,VOL,SYS,IFMIB,LLMIB current
+  class V3,TRAP,SYSLOG,CFG,CLI,NETCONF,RESTCONF,VERIFY planned
+```
+
+The switch configuration options at the bottom are **alternatives to
+investigate**, not selected implementations. The project currently renders
+CLI text for review and stores it in PostgreSQL; it has no SSH, NETCONF, or
+RESTCONF client that opens a device session. Select a write protocol only after
+checking the exact switch model/firmware, vendor support, authentication
+requirements, and lab acceptance criteria. The current Compose DB connection
+uses `sslmode=disable`; the internal HTTP paths are not a replacement for
+TLS at a real deployment boundary.
+
+### Protocols and concepts to study
+
+| Protocol or concept | Where it appears | Current status and what to learn |
+|---|---|---|
+| **SNMP polling** | `telegrafconfig/config.go`; generated `inventory-targets.conf` | Current SNMPv1/v2c polling over UDP 161 uses community strings; configure device access as read-only. Study manager/agent roles, GET, table walks, OIDs, MIBs, timeouts, retries, and access views. Communities are currently stored in plaintext; this is a deployment risk, not a credential pattern to copy. |
+| **MIB-II system group** | Generated Telegraf system fields | Current identity and freshness use `sysName`, `sysDescr`, `sysUpTime`, and `sysObjectID`. Study scalar OIDs, value types, sysObjectID vendor identification, and why sysDescr parsing is not a robust model database. |
+| **IF-MIB (including ifXTable)** | Generated interface table; `handlers/inventory.go` | Current collection includes interface index, description, admin/oper state, speed, 64-bit counters, errors, and discards. Study ifIndex/table indexes, 32- vs 64-bit counters, counter wrap/reset, sample intervals, and deriving bits/second. Raw telemetry is not fully normalized into canonical interface records. |
+| **LLDP and LLDP-MIB** | Telegraf LLDP table; `topology/topology.go` | LLDP is a Layer-2 neighbor protocol; this NMS reads neighbor information from LLDP-MIB using SNMP rather than directly decoding Ethernet LLDP frames. Study chassis/port IDs, remote system names, table indexes, and neighbor-to-inventory matching. |
+| **ICMP Echo** | `ping/pinger.go`; generated Telegraf ping input | Current reachability checks use ICMP Echo, with Go and Telegraf polling paths. Study echo request/reply, RTT, packet loss, timeout behavior, and network ACLs. ICMP has no TCP/UDP port. |
+| **HTTP and JSON API** | `main.go`, `handlers/`, `ui/src/api.ts`, `ui/nginx.conf` | Current browser-to-API path is same-origin HTTP/JSON through Nginx; the Go API listens on internal port 8080. Study request methods, status codes, JSON validation, cookies, session handling, CSRF, origin checks, and reverse proxies. |
+| **PostgreSQL wire protocol and SQL** | `db/db.go`, `migration.sql`, Telegraf output | Go uses `pgx`; Telegraf writes through its PostgreSQL output plugin. Study relational keys, transactions, indexes, parameterized queries, hypertables, time-series retention, and raw-versus-normalized data. Compose uses TCP 5432 only on its internal data network. |
+| **Docker Compose networking** | `docker-compose.yml` | Current services are separated across `app_net`, `nms_net`, and internal `data_net`; the browser reaches Nginx, while the API and database are not host-published. Study service DNS, port publishing versus `expose`, named volumes, health checks, and network boundaries. |
+| **SNMPv3** | Product/security future scope | Planned, not supported by the current target generator. Study USM security levels, `authPriv`, engine IDs, credential rotation, and per-device access control before designing credential profiles. |
+| **SNMP traps/informs** | Product future scope | Not received by the current app. Study event receiver behavior, trap versus inform reliability, UDP 162, authentication, rate limiting, parsing, and event-to-alarm mapping. |
+| **Syslog** | Product future scope | Not ingested today. Study message framing, severity/facility, vendor formats, UDP/TCP/TLS transport trade-offs, parsing, and bounded event retention. Port selection must follow deployment policy. |
+| **Switch write protocols** | Configuration roadmap | None implemented. Compare vendor CLI over SSH, NETCONF over SSH with YANG models, and RESTCONF over HTTPS only if the target switch supports them. Study candidate configuration, commit/confirmed-commit where available, idempotency, read-back verification, backup/diff, failure recovery, and least-privilege accounts. |
+
+### Recommended reading order
+
+1. **Run and network boundaries:** [`../docker-compose.yml`](../docker-compose.yml)
+   and [`running.md`](running.md).
+2. **Process startup and API routes:** [`../main.go`](../main.go), then
+   [`../handlers/security.go`](../handlers/security.go) and
+   [`../handlers`](../handlers).
+3. **Collection and protocols:** [`../telegraf.conf`](../telegraf.conf),
+   [`../telegrafconfig/config.go`](../telegrafconfig/config.go), and
+   [`../ping/pinger.go`](../ping/pinger.go).
+4. **Storage and schema:** [`../db/db.go`](../db/db.go) and
+   [`../migration.sql`](../migration.sql).
+5. **Processing:** [`../topology/topology.go`](../topology/topology.go),
+   [`../discovery/discovery.go`](../discovery/discovery.go), and
+   [`../alert`](../alert).
+6. **User interface:** [`../ui/src/api.ts`](../ui/src/api.ts),
+   [`../ui/src/App.tsx`](../ui/src/App.tsx), and
+   [`../ui/nginx.conf`](../ui/nginx.conf).
+7. **Configuration scope:** [`../handlers/configuration_os.go`](../handlers/configuration_os.go),
+   [`../handlers/configuration.go`](../handlers/configuration.go), then the
+   configuration section in [`product-future-scope.md`](product-future-scope.md).
+
+Follow the protocols in the table for the behavior that exists now. Treat the
+planned protocol options as research topics until a specific switch model,
+firmware, supported management interface, and acceptance test are agreed.

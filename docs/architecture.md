@@ -6,7 +6,7 @@ feature required for a production NMS is complete. For the actual local startup
 procedure, see [running.md](running.md). For the real-network pilot checklist,
 see [real-world-deployment.md](real-world-deployment.md).
 
-## 1. System at a glance
+## 1. Current architecture at a glance
 
 ```mermaid
 flowchart LR
@@ -24,6 +24,62 @@ flowchart LR
   UI[Browser: React UI] -->|same-origin /api proxy| NG[Nginx in nms-ui]
   NG --> API
   GF[Grafana: engineering aid] --> DB
+```
+
+The graph below separates the checked-in implementation from the roadmap in
+[`product-future-scope.md`](product-future-scope.md). Solid arrows and green
+nodes describe current behavior; amber nodes identify existing but incomplete
+paths; dashed arrows and blue nodes are planned capabilities, not delivered
+features.
+
+```mermaid
+flowchart LR
+  DEV[Managed switches and routers]
+  T[Telegraf<br/>SNMPv1/v2c, IF-MIB, LLDP]
+  P[Go ICMP worker]
+  DB[(TimescaleDB / PostgreSQL)]
+  W[Go workers<br/>discovery, topology, alarms]
+  API[Go REST API<br/>inventory, dashboard, audit, drafts]
+  UI[React operator UI]
+  NG[Nginx API proxy]
+  GF[Grafana engineering dashboards]
+  DRAFT[Configuration draft queue<br/>VLAN and port VLAN only]
+
+  DEV -->|inventory-generated polling| T
+  DEV -->|reachability checks| P
+  T --> DB
+  P --> DB
+  DB --> W
+  W --> DB
+  DB --> API
+  UI --> NG --> API
+  API --> DRAFT --> DB
+  DB --> GF
+
+  subgraph Planned["Planned product scope — not implemented"]
+    SEC[Protected credentials<br/>SNMPv3 and vendor profiles]
+    NORM[Canonical telemetry<br/>and poll health]
+    EVENTS[Trap and syslog ingestion]
+    INCIDENTS[Configurable alarm lifecycle<br/>and notifications]
+    CONFIG[Approved configuration management<br/>vendor adapters, backup, diff, rollback]
+    REPORTS[Configurable dashboards,<br/>reports and service views]
+  end
+
+  SEC -.-> T
+  T -.-> NORM
+  DEV -.-> EVENTS
+  NORM -.-> INCIDENTS
+  EVENTS -.-> INCIDENTS
+  API -.-> CONFIG
+  CONFIG -.-> DEV
+  API -.-> REPORTS
+
+  classDef done fill:#173d35,stroke:#57d3a0,color:#e7fff5
+  classDef partial fill:#45391b,stroke:#f0bb55,color:#fff6dd
+  classDef planned fill:#172d4a,stroke:#72a7ff,color:#eaf2ff
+  class DEV,T,P,DB,API,UI,NG,GF done
+  class W,DRAFT partial
+  class SEC,NORM,EVENTS,INCIDENTS,CONFIG,REPORTS planned
 ```
 
 Telegraf's base settings and PostgreSQL output are in
@@ -343,24 +399,132 @@ To trace a user-visible field end-to-end, follow this chain:
    `telegraf.conf`.
 5. Columns/indexes in `migration.sql` and any runtime repair in `db/db.go`.
 
-## 9. Repository map for manual coding
+## 9. Repository structure and file responsibilities
 
-| Path | Read/change it when working on… |
-|---|---|
-| `main.go` | Process startup, worker intervals, alarm registration, HTTP route table, shutdown |
-| `db/db.go` | DB pool, runtime schema synchronization, model catalog seed, DB helper methods |
-| `migration.sql` | Fresh database schema, indexes, seed data, hypertable declarations |
-| `telegraf.conf` | Telegraf agent defaults and PostgreSQL output; generated inventory inputs live in `telegrafconfig/config.go` |
-| `ping/pinger.go` | Inventory-driven ICMP, result persistence |
-| `discovery/discovery.go` | Automatic insertion of unregistered SNMP reporting IPs |
-| `topology/topology.go` | LLDP row parsing, neighbor resolution, graph edge expiry |
-| `alert/` | Alarm strategy interface, query, threshold, severity and recovery logic |
-| `handlers/` | HTTP API, SQL aggregation, request validation, audit/security behavior |
-| `ui/src/api.ts` | Endpoint calls, browser session/CSRF handling and API response types |
-| `ui/src/App.tsx` | React views, forms, state, refresh and navigation |
-| `ui/nginx.conf` | Static serving, API reverse proxy, UI response headers and rate limits |
-| `docker-compose.yml` | Services, networks, volumes, ports and container security settings |
-| `docs/real-world-deployment.md` | Real-device pilot, adaptation checklist and operational constraints |
+This tree lists project source, configuration, documentation, tests, and
+operator-facing assets. `node_modules`, build output, and generated runtime
+data are not checked in.
+
+```text
+nms/
+├── .agents/skills/taste/
+│   ├── SKILL.md                         Project UI design conventions
+│   └── agents/openai.yaml               Skill agent metadata
+├── .github/workflows/go.yml             Go CI workflow
+├── .dockerignore                        Files excluded from Docker build contexts
+├── .env.example                         Local environment variable template
+├── .gitignore                           Git exclusions
+├── Dockerfile.mock                      Image recipe for mock SNMP agents
+├── PROJECT_STATUS.md                    Implementation snapshot and known gaps
+├── README.md                            Project overview and documentation entry point
+├── docker-compose.yml                   Local services, networks, volumes, and ports
+├── dockerfile                           Go middleware container build
+├── go.mod, go.sum                       Go module and dependency checksums
+├── main.go                              Startup, workers, routes, shutdown
+├── migration.sql                        Fresh-database schema and demo seed data
+├── mock-entrypoint.sh                   Mock-agent container startup
+├── telegraf.conf                        Shared Telegraf defaults and database output
+├── ucd-sim                              Mock SNMP agent simulator
+├── alert/
+│   ├── evaluator.go                     Alarm scheduling and worker pool
+│   ├── observer.go                      Alarm observation/query helpers
+│   ├── strategiesImpl.go                Implemented alarm conditions and recovery
+│   ├── strategy.go                      Alarm strategy contract
+│   └── types.go                         Alarm types and shared data
+├── db/
+│   ├── db.go                            Pool, runtime schema setup, model catalog
+│   └── sample_data.sql                  Optional demo dataset
+├── discovery/
+│   └── discovery.go                     Discovery from observed SNMP interface rows
+├── docs/
+│   ├── architecture.md                  Current architecture, graph, tree, code map
+│   ├── client-requirements-gap-plan.md  PRL-specific compliance gaps and gates
+│   ├── client-response-and-delivery-estimate.md
+│   │                                     PRL-specific response draft and estimate
+│   ├── data-boundary.md                 App traffic and outbound-data boundaries
+│   ├── product-future-scope.md          Product backlog and proposed release sequence
+│   ├── real-world-deployment.md         Real-device pilot and deployment checklist
+│   ├── running.md                       Setup, run, test, and troubleshooting guide
+│   ├── security-hardening-future-scope.md
+│   │                                     Deployment security backlog
+│   └── ui-security-baseline.md          Current UI security controls and requirements
+├── grafana/
+│   ├── Dockerfile                       Branded Grafana image build
+│   ├── branding/
+│   │   ├── apple-touch-icon.png          Apple touch icon
+│   │   ├── fav32.png                     Browser favicon
+│   │   └── nms-logo.svg                  NMS logo
+│   └── provisioning/
+│       ├── dashboards/
+│       │   ├── dashboards.yaml           Dashboard provisioning configuration
+│       │   └── json/
+│       │       ├── interface-engineering.json
+│       │       │                           Interface metrics dashboard
+│       │       ├── network-topology.json  Topology dashboard
+│       │       └── noc-overview.json      NOC overview dashboard
+│       └── datasources/
+│           └── datasources.yaml           PostgreSQL datasource configuration
+├── handlers/
+│   ├── audit.go                         Audit event API and request activity recording
+│   ├── catalog.go                       Supported device model catalog endpoint
+│   ├── configuration.go                 Draft-plan validation and persistence
+│   ├── configuration_os.go              Switch identity and profile detection
+│   ├── configuration_db_test_helpers_test.go
+│   │                                     Configuration handler test doubles
+│   ├── configuration_handler_test.go   Configuration plan persistence tests
+│   ├── configuration_http_test.go      Configuration HTTP boundary tests
+│   ├── configuration_os_test.go        OS/profile detection tests
+│   ├── configuration_test.go           Command rendering validation tests
+│   ├── dashboard.go                     Dashboard data API
+│   ├── devices.go                       Device inventory CRUD and model validation
+│   ├── inventory.go                     Fleet and device-detail APIs
+│   ├── monitoring_mode.go               Test/production monitoring mode API
+│   ├── security.go                      Sessions, CSRF, origin checks, security headers
+│   └── security_test.go                 Authentication and security tests
+├── output/pdf/
+│   └── nms-statement-of-work.pdf         Project statement-of-work document
+├── ping/
+│   └── pinger.go                        Inventory-driven ICMP checks
+├── scripts/
+│   └── push-images.sh                   Multi-platform image publishing helper
+├── telegrafconfig/
+│   └── config.go                        Generated Telegraf target configuration
+├── topology/
+│   └── topology.go                      LLDP neighbor resolution and edge sync
+└── ui/
+    ├── .dockerignore                     UI Docker build exclusions
+    ├── .gitignore                        UI Git exclusions
+    ├── .oxlintrc.json                   Frontend lint rules
+    ├── Dockerfile                       UI build and static serving image
+    ├── README.md                        UI-specific development notes
+    ├── bun.lock                         Frontend dependency lockfile
+    ├── index.html                        Browser document shell
+    ├── nginx.conf                       Static UI server and API reverse proxy
+    ├── package.json                      Frontend dependencies and scripts
+    ├── tsconfig.app.json                 Application TypeScript settings
+    ├── tsconfig.json                     Shared TypeScript settings
+    ├── tsconfig.node.json                Vite/tooling TypeScript settings
+    ├── vite.config.ts                   Vite build and development configuration
+    ├── public/
+    │   ├── ccl-logo-dark.png             Dark-background logo
+    │   ├── ccl-logo.png                  Primary brand logo
+    │   ├── favicon.svg                   Browser favicon
+    │   └── icons.svg                     Shared SVG icon set
+    └── src/
+        ├── App.tsx                       Views, navigation, forms, and UI state
+        ├── App.css                       App-level styles
+        ├── api.ts                        Typed API client and session/CSRF requests
+        ├── index.css                     Global styles and design tokens
+        ├── main.tsx                      React application entry point
+        └── assets/
+            ├── hero.png                  Bundled hero artwork
+            ├── react.svg                 Starter React graphic
+            └── vite.svg                  Starter Vite graphic
+```
+
+In the diagram, “configuration management” means a planned capability, not
+the current configuration draft feature. The implemented path saves VLAN and
+port VLAN command previews only; no command is sent to a switch.
 
 ### Typical coding sequence: add a device metric
 
